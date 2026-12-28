@@ -1,0 +1,16 @@
+# Compiled simulation binaries & root scratch VCD copies
+*.vvp
+/sim/
+
+# ModelSim / QuestaSim work & temp files
+work/
+transcript
+vsim.wlf
+*.vstf
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.bak

@@ -1,0 +1,241 @@
+//==============================================================================
+// Module      : junction_controller_adaptive
+// Project     : Adaptive Multi-Junction Traffic Grid Controller (AMTGC)
+// Task        : Task 4 - Traffic-Adaptive Timing
+// Standard    : IEEE 1364-2001 (Verilog-2001)
+// Description : Extended adaptive wrapper/FSM preserving the exact Task 2
+//               6-state Moore FSM and reusing generic_timer.v UNMODIFIED.
+//               - Samples adaptive_green_time at the START of each green phase
+//                 (when entering ST_NS_GREEN or ST_EW_GREEN) so green duration
+//                 is never altered mid-phase.
+//               - Clamps adaptive_green_time strictly within
+//                 [MIN_GREEN_TIME, MAX_GREEN_TIME].
+//               - When adaptive_en == 0, uses fixed GREEN_TIME (legacy mode).
+//               - Keeps Yellow, All-Red, Pedestrian, Emergency, and
+//                 ns_green_enable behavior identical to Task 2.
+//==============================================================================
+
+module junction_controller_adaptive #(
+    parameter GREEN_TIME     = 10,
+    parameter MIN_GREEN_TIME = 4,
+    parameter MAX_GREEN_TIME = 20,
+    parameter YELLOW_TIME    = 3,
+    parameter RED_TIME       = 2,
+    parameter PED_TIME       = 5,
+    parameter COUNTER_WIDTH  = 8
+) (
+    input  wire                     clk,
+    input  wire                     rst,
+    input  wire                     emergency_override,
+    input  wire                     ped_grant,
+    input  wire                     ns_green_enable,
+    input  wire                     adaptive_en,
+    input  wire [COUNTER_WIDTH-1:0] adaptive_green_time,
+    output reg  [2:0]               lights_ns,
+    output reg  [2:0]               lights_ew,
+    output reg                      ped_light,
+    output reg                      ped_done,
+    output reg                      ns_green
+);
+
+    // One-hot traffic light encoding: [2]=RED, [1]=YELLOW, [0]=GREEN
+    localparam [2:0] LIGHT_RED    = 3'b100;
+    localparam [2:0] LIGHT_YELLOW = 3'b010;
+    localparam [2:0] LIGHT_GREEN  = 3'b001;
+
+    // Explicit Moore FSM states
+    localparam [2:0] ST_ALL_RED   = 3'd0;
+    localparam [2:0] ST_NS_GREEN  = 3'd1;
+    localparam [2:0] ST_NS_YELLOW = 3'd2;
+    localparam [2:0] ST_EW_GREEN  = 3'd3;
+    localparam [2:0] ST_EW_YELLOW = 3'd4;
+    localparam [2:0] ST_PED_PHASE = 3'd5;
+
+    localparam [COUNTER_WIDTH-1:0] P_GREEN_TIME  = GREEN_TIME;
+    localparam [COUNTER_WIDTH-1:0] P_MIN_GREEN   = MIN_GREEN_TIME;
+    localparam [COUNTER_WIDTH-1:0] P_MAX_GREEN   = MAX_GREEN_TIME;
+    localparam [COUNTER_WIDTH-1:0] P_YELLOW_TIME = YELLOW_TIME;
+    localparam [COUNTER_WIDTH-1:0] P_RED_TIME    = (RED_TIME > 0) ? RED_TIME : 1;
+    localparam [COUNTER_WIDTH-1:0] P_PED_TIME    = PED_TIME;
+
+    reg [2:0] state;
+    reg [2:0] next_state;
+    reg       next_is_ew;
+    reg       started;
+    reg       ped_serviced;
+    reg       all_red_done_held;
+
+    reg                      timer_start;
+    reg  [COUNTER_WIDTH-1:0] count_target;
+    wire                     timer_done;
+    wire                     timer_rst;
+
+    // Select adaptive or fixed green duration, strictly clamped to [MIN, MAX]
+    wire [COUNTER_WIDTH-1:0] clamped_adaptive =
+        (adaptive_green_time < P_MIN_GREEN) ? P_MIN_GREEN :
+        (adaptive_green_time > P_MAX_GREEN) ? P_MAX_GREEN :
+                                              adaptive_green_time;
+    wire [COUNTER_WIDTH-1:0] selected_green_time =
+        adaptive_en ? clamped_adaptive : P_GREEN_TIME;
+
+    assign timer_rst = rst | emergency_override;
+
+    // Reuse UNMODIFIED Task 2 generic_timer
+    generic_timer #(
+        .COUNTER_WIDTH(COUNTER_WIDTH)
+    ) u_timer (
+        .clk          (clk),
+        .rst          (timer_rst),
+        .start        (timer_start),
+        .count_target (count_target),
+        .done         (timer_done)
+    );
+
+    // Combinational next-state and timer control logic
+    // (selected_green_time is loaded ONLY when transitioning into Green)
+    always @(*) begin
+        next_state   = state;
+        timer_start  = 1'b0;
+        count_target = P_RED_TIME;
+
+        if (!started) begin
+            timer_start  = 1'b1;
+            count_target = P_RED_TIME;
+        end else begin
+            case (state)
+                ST_ALL_RED: begin
+                    if (timer_done || all_red_done_held) begin
+                        if (ped_grant && !ped_serviced) begin
+                            next_state   = ST_PED_PHASE;
+                            timer_start  = 1'b1;
+                            count_target = P_PED_TIME;
+                        end else if (next_is_ew) begin
+                            next_state   = ST_EW_GREEN;
+                            timer_start  = 1'b1;
+                            count_target = selected_green_time;
+                        end else if (ns_green_enable) begin
+                            next_state   = ST_NS_GREEN;
+                            timer_start  = 1'b1;
+                            count_target = selected_green_time;
+                        end
+                    end
+                end
+
+                ST_NS_GREEN: begin
+                    if (timer_done) begin
+                        next_state   = ST_NS_YELLOW;
+                        timer_start  = 1'b1;
+                        count_target = P_YELLOW_TIME;
+                    end
+                end
+
+                ST_NS_YELLOW: begin
+                    if (timer_done) begin
+                        next_state   = ST_ALL_RED;
+                        timer_start  = 1'b1;
+                        count_target = P_RED_TIME;
+                    end
+                end
+
+                ST_EW_GREEN: begin
+                    if (timer_done) begin
+                        next_state   = ST_EW_YELLOW;
+                        timer_start  = 1'b1;
+                        count_target = P_YELLOW_TIME;
+                    end
+                end
+
+                ST_EW_YELLOW: begin
+                    if (timer_done) begin
+                        next_state   = ST_ALL_RED;
+                        timer_start  = 1'b1;
+                        count_target = P_RED_TIME;
+                    end
+                end
+
+                ST_PED_PHASE: begin
+                    if (timer_done) begin
+                        if (next_is_ew) begin
+                            next_state   = ST_EW_GREEN;
+                            timer_start  = 1'b1;
+                            count_target = selected_green_time;
+                        end else if (ns_green_enable) begin
+                            next_state   = ST_NS_GREEN;
+                            timer_start  = 1'b1;
+                            count_target = selected_green_time;
+                        end else begin
+                            next_state   = ST_ALL_RED;
+                            timer_start  = 1'b0;
+                            count_target = P_RED_TIME;
+                        end
+                    end
+                end
+
+                default: begin
+                    next_state   = ST_ALL_RED;
+                    timer_start  = 1'b1;
+                    count_target = P_RED_TIME;
+                end
+            endcase
+        end
+    end
+
+    // Sequential state, direction tracking, pedestrian handshake, and reset/emergency
+    always @(posedge clk) begin
+        if (rst || emergency_override) begin
+            state             <= ST_ALL_RED;
+            next_is_ew        <= 1'b0;
+            started           <= 1'b0;
+            ped_serviced      <= 1'b0;
+            all_red_done_held <= 1'b0;
+            ped_done          <= 1'b0;
+        end else begin
+            started  <= 1'b1;
+            state    <= next_state;
+            ped_done <= 1'b0;
+
+            if (state == ST_NS_YELLOW && timer_done) begin
+                next_is_ew <= 1'b1;
+            end else if (state == ST_EW_YELLOW && timer_done) begin
+                next_is_ew <= 1'b0;
+            end
+
+            if (!ped_grant) begin
+                ped_serviced <= 1'b0;
+            end else if (next_state == ST_PED_PHASE && state != ST_PED_PHASE) begin
+                ped_serviced <= 1'b1;
+            end
+
+            if (next_state != ST_ALL_RED) begin
+                all_red_done_held <= 1'b0;
+            end else if (state == ST_ALL_RED && timer_done) begin
+                all_red_done_held <= 1'b1;
+            end else if (state == ST_PED_PHASE && timer_done && !next_is_ew && !ns_green_enable) begin
+                all_red_done_held <= 1'b1;
+            end
+
+            if (state == ST_PED_PHASE && timer_done) begin
+                ped_done <= 1'b1;
+            end
+        end
+    end
+
+    // Moore output logic
+    always @(*) begin
+        lights_ns = LIGHT_RED;
+        lights_ew = LIGHT_RED;
+        ped_light = 1'b0;
+        ns_green  = 1'b0;
+
+        case (state)
+            ST_ALL_RED:   begin lights_ns = LIGHT_RED;    lights_ew = LIGHT_RED;    ped_light = 1'b0; ns_green = 1'b0; end
+            ST_NS_GREEN:  begin lights_ns = LIGHT_GREEN;  lights_ew = LIGHT_RED;    ped_light = 1'b0; ns_green = 1'b1; end
+            ST_NS_YELLOW: begin lights_ns = LIGHT_YELLOW; lights_ew = LIGHT_RED;    ped_light = 1'b0; ns_green = 1'b0; end
+            ST_EW_GREEN:  begin lights_ns = LIGHT_RED;    lights_ew = LIGHT_GREEN;  ped_light = 1'b0; ns_green = 1'b0; end
+            ST_EW_YELLOW: begin lights_ns = LIGHT_RED;    lights_ew = LIGHT_YELLOW; ped_light = 1'b0; ns_green = 1'b0; end
+            ST_PED_PHASE: begin lights_ns = LIGHT_RED;    lights_ew = LIGHT_RED;    ped_light = 1'b1; ns_green = 1'b0; end
+            default:      begin lights_ns = LIGHT_RED;    lights_ew = LIGHT_RED;    ped_light = 1'b0; ns_green = 1'b0; end
+        endcase
+    end
+
+endmodule
